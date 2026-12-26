@@ -1012,6 +1012,18 @@ absl::Status AlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
     }
   }
 
+  // A + (-B) => A - B
+  // (-A) + B => B - A
+  HloInstruction *minuend, *subtrahend;
+  if (Match(add, m::AddAnyOrder(m::Op(&minuend),
+                                m::Negate(m::NonConstant(&subtrahend)))) &&
+      !HloPredicateIsOp<HloOpcode::kNegate>(minuend)) {
+    VLOG(10) << "trying transform [A + (-B) => A - B]: " << add->ToString();
+    return ReplaceWithNewInstruction(
+        add, HloInstruction::CreateBinary(add->shape(), HloOpcode::kSubtract,
+                                          minuend, subtrahend));
+  }
+
   // Convert add with fullshape into add with partial shape when a
   // portion of add is effective:
   //             zero (fullshape)   rhs (partialshape)

@@ -474,6 +474,133 @@ TEST_F(AlgebraicSimplifierTest, AddSubSame2) {
               GmockMatch(m::Parameter(1)));
 }
 
+// Test that A + (-B) is simplified to A - B.
+TEST_F(AlgebraicSimplifierTest, AddNegateToSubtract) {
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    test {
+      x = f32[4] parameter(0)
+      y = f32[4] parameter(1)
+      neg = f32[4] negate(y)
+      ROOT add = f32[4] add(x, neg)
+    }
+  )hlo"));
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(m->entry_computation()->root_instruction(),
+              GmockMatch(m::Subtract(m::Parameter(0), m::Parameter(1))));
+}
+
+// Test that (-A) + B is simplified to B - A, for integers as well.
+TEST_F(AlgebraicSimplifierTest, AddNegateToSubtractNegateOnLhs) {
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    test {
+      x = s32[4] parameter(0)
+      y = s32[4] parameter(1)
+      neg = s32[4] negate(x)
+      ROOT add = s32[4] add(neg, y)
+    }
+  )hlo"));
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(m->entry_computation()->root_instruction(),
+              GmockMatch(m::Subtract(m::Parameter(1), m::Parameter(0))));
+}
+
+// Test that A + (-B) is simplified to A - B when -B has other users.
+TEST_F(AlgebraicSimplifierTest, AddNegateWithOtherUserToSubtract) {
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    test {
+      x = f32[4] parameter(0)
+      y = f32[4] parameter(1)
+      neg = f32[4] negate(y)
+      add = f32[4] add(x, neg)
+      ROOT t = (f32[4], f32[4]) tuple(add, neg)
+    }
+  )hlo"));
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(m->entry_computation()->root_instruction(),
+              GmockMatch(m::Tuple(m::Subtract(m::Parameter(0), m::Parameter(1)),
+                                  m::Negate(m::Parameter(1)))));
+}
+
+// Test that a negate used only by such adds is removed.
+TEST_F(AlgebraicSimplifierTest, AddNegateSharedByTwoAdds) {
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    test {
+      x = f32[4] parameter(0)
+      y = f32[4] parameter(1)
+      z = f32[4] parameter(2)
+      neg = f32[4] negate(y)
+      add0 = f32[4] add(x, neg)
+      add1 = f32[4] add(neg, z)
+      ROOT t = (f32[4], f32[4]) tuple(add0, add1)
+    }
+  )hlo"));
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      m->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(m::Subtract(m::Parameter(0), m::Parameter(1)),
+                          m::Subtract(m::Parameter(2), m::Parameter(1)))));
+  EXPECT_EQ(m->entry_computation()->instruction_count(), 6);
+}
+
+// A - Const is canonicalized to A + (-Const), so A + (-Const) must not be
+// turned back into a subtraction.
+TEST_F(AlgebraicSimplifierTest, AddNegateOfConstantIsNotRewritten) {
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    test {
+      x = f32[] parameter(0)
+      c = f32[] constant(42)
+      neg = f32[] negate(c)
+      ROOT add = f32[] add(x, neg)
+    }
+  )hlo"));
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+}
+
+// Test that the canonicalization of A - Const still reaches a fixed point.
+TEST_F(AlgebraicSimplifierTest, SubConstCanonicalizationToFixedPoint) {
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    test {
+      x = f32[] parameter(0)
+      c = f32[] constant(42)
+      ROOT sub = f32[] subtract(x, c)
+    }
+  )hlo"));
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_run_to_fixed_point(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      m->entry_computation()->root_instruction(),
+      GmockMatch(m::Add(m::Parameter(0), m::Negate(m::ConstantScalar(42)))));
+}
+
+// (-A) + (-B) is left alone.
+TEST_F(AlgebraicSimplifierTest, AddOfTwoNegatesIsNotRewritten) {
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    test {
+      x = f32[4] parameter(0)
+      y = f32[4] parameter(1)
+      neg_x = f32[4] negate(x)
+      neg_y = f32[4] negate(y)
+      ROOT add = f32[4] add(neg_x, neg_y)
+    }
+  )hlo"));
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+}
+
 TEST_F(AlgebraicSimplifierTest, FactorIntegerAddition) {
   constexpr absl::string_view kModuleStr = R"(
     HloModule m
